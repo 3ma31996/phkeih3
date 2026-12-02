@@ -1303,6 +1303,7 @@
     <script src="js/eperformance.js"></script>
     <script src="js/contacts.js"></script>
     <script src="js/event.js"></script>
+    <script src="js/datasafety.js"></script>
     <!-- Core Firebase + login + sinkronisasi data.
          Ditaruh inline (module) agar situs jalan baik dibuka lokal (file://) maupun online. -->
     <script type="module">
@@ -1368,12 +1369,54 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebas
 
         // 3. LISTENERS REALTIME CLOUD (dipasang setelah user terautentikasi,
         //    supaya tidak ditolak Firestore Rules & data langsung masuk tanpa refresh)
+        //
+        // ============================================================
+        // PENGAMAN DATA (perbaikan insiden 2 Des 2026)
+        // - Snapshot dari CACHE (offline/koneksi lambat) TIDAK dipakai sebelum
+        //   data asli dari SERVER pernah termuat -> tidak ada lagi "dokumen dianggap kosong".
+        // - saveData() DIKUNCI sampai data server termuat (window._dataReady).
+        // - saveData() menolak penyimpanan yang tiba-tiba mengosongkan data.
+        // - Seed akun bawaan hanya menulis field 'accounts' (merge), tidak menyentuh data lain.
+        // ============================================================
+        window._dataReady = false;
+        window._serverCounts = null;
+        window._syncState = 'idle';
+
+        function wtCounts(d) {
+            d = d || {};
+            return {
+                tasks: (d.tasks || []).length,
+                discussions: (d.discussions || []).length,
+                todoList: (d.todoList || []).length,
+                manualRecall: (d.manualRecall || []).length,
+                presences: (d.presences || []).length,
+                contacts: (d.contacts || []).length,
+                categoryCodes: (d.categoryCodes || []).length,
+                accounts: (d.accounts || []).length
+            };
+        }
+        window._wtCounts = wtCounts;
+
+        function setSync(state, detail) {
+            window._syncState = state;
+            if (window.WTSafety && window.WTSafety.setStatus) window.WTSafety.setStatus(state, detail);
+        }
+
         window.startRealtimeSync = function() {
             if (window._unsubSnapshot) return; // sudah aktif
-            window._unsubSnapshot = onSnapshot(docRef, (snapshot) => {
+            setSync('loading');
+            window._unsubSnapshot = onSnapshot(docRef, { includeMetadataChanges: true }, (snapshot) => {
+            var fromCache = snapshot.metadata.fromCache;
+
+            // Abaikan snapshot cache sebelum data server pernah termuat.
+            if (fromCache && !window._dataReady) {
+                setSync('offline');
+                return;
+            }
+
             if (snapshot.exists()) {
                 const data = snapshot.data();
-                
+
                 if (lastTaskSnapshot && window.currentUser) {
                     window.checkAndTriggerNotifications(lastTaskSnapshot, data.tasks || []);
                 }
@@ -1388,6 +1431,17 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebas
                 window.categoryCodes = data.categoryCodes || [];
                 window.presences = data.presences || [];
                 window.contacts = data.contacts || [];
+
+                if (!fromCache) {
+                    window._dataReady = true;
+                    window._serverCounts = wtCounts(data);
+                    window._lastServerMeta = { lastUpdated: data.lastUpdated || '', lastUpdatedBy: data.lastUpdatedBy || '' };
+                    setSync('ok');
+                    // Backup otomatis (browser + folder laptop bila sudah dipilih)
+                    if (window.WTSafety && window.WTSafety.onServerData) window.WTSafety.onServerData(data);
+                } else {
+                    setSync('offline');
+                }
 
                 // --- AKUN ---
                 window.accounts = data.accounts || [];
@@ -1405,7 +1459,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebas
                     } catch (e) {}
                 } else {
                     window.USERS = window.DEFAULT_USERS.slice();
-                    window.seedDefaultAccounts(); // dokumen ada tapi belum ada akun -> seed
+                    if (!fromCache) window.seedDefaultAccounts(); // dokumen ada tapi belum ada akun -> seed (merge, aman)
                 }
 
                 lastTaskSnapshot = JSON.parse(JSON.stringify(window.tasks));
@@ -1427,42 +1481,92 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebas
                 }
 
                 if (window.currentUser) window.checkDeadlineReminders();
-            } else {
-                // Dokumen belum ada sama sekali -> seed akun default agar login bisa jalan
+            } else if (!fromCache) {
+                // Server mengonfirmasi dokumen benar-benar belum ada (database baru).
+                // Seed HANYA field 'accounts' dengan merge -> tidak pernah menimpa data lain.
+                window._dataReady = true;
+                window._serverCounts = wtCounts({});
+                setSync('ok');
                 window.seedDefaultAccounts();
             }
         }, (error) => {
             // Dengan Firestore Rules yang ketat, membaca data sebelum login akan ditolak.
             // Ini NORMAL: tampilkan layar pilih profil dari cache/daftar default.
             console.warn('Sync error (normal jika sesaat sebelum login):', error && error.code);
+            if (window.currentUser) setSync('error', (error && error.code) || 'unknown');
             if (!window.currentUser) window.renderLoginAccounts();
+            // Listener Firestore berhenti setelah error -> izinkan dipasang ulang.
+            window._unsubSnapshot = null;
+            window._dataReady = false;
+            setTimeout(function() { if (window._fbUser) window.startRealtimeSync(); }, 8000);
         });
         };
 
-        async function syncToFirebase() {
+        // Deteksi penyimpanan yang mengosongkan / memangkas drastis data.
+        function wtSuspiciousDrop(before, after) {
+            if (!before) return null;
+            var keys = ['tasks', 'manualRecall', 'contacts', 'discussions', 'todoList', 'presences'];
+            var problems = [];
+            keys.forEach(function(k) {
+                var b = before[k] || 0, a = after[k] || 0;
+                if (b >= 3 && a === 0) problems.push(k + ': ' + b + ' → 0');
+                else if (b >= 10 && a < b * 0.5) problems.push(k + ': ' + b + ' → ' + a);
+            });
+            if ((before.accounts || 0) > 0 && (after.accounts || 0) === 0) problems.push('accounts: ' + before.accounts + ' → 0');
+            return problems.length ? problems : null;
+        }
+
+        async function syncToFirebase(opts) {
+            opts = opts || {};
+            if (!window._dataReady) {
+                var msg = '⚠️ Data dari server belum termuat (koneksi lambat/terputus).\n\nPerubahan TIDAK disimpan agar data tim tidak tertimpa.\nTunggu indikator hijau "Tersinkron", lalu ulangi.';
+                if (window.WTSafety && window.WTSafety.toast) window.WTSafety.toast(msg, 'error'); else alert(msg);
+                return false;
+            }
+            var payload = {
+                tasks: window.tasks || [],
+                discussions: window.discussions || [],
+                todoList: window.todoList || [],
+                manualRecall: window.manualRecall || [],
+                categoryCodes: window.categoryCodes || [],
+                presences: window.presences || [],
+                contacts: window.contacts || [],
+                accounts: window.accounts || [],
+                lastUpdated: new Date().toISOString(),
+                lastUpdatedBy: window.currentUser ? (window.currentUser.name + ' (' + window.currentUser.id + ')') : 'unknown'
+            };
+            var after = wtCounts(payload);
+            var drop = wtSuspiciousDrop(window._serverCounts, after);
+            if (drop && !opts.allowDrop) {
+                var ok = confirm('🛑 PERINGATAN: penyimpanan ini akan MENGHAPUS banyak data sekaligus:\n\n- ' + drop.join('\n- ') +
+                    '\n\nIni biasanya tanda error, bukan tindakan yang disengaja.\nKlik BATAL (disarankan) lalu muat ulang halaman.\nKlik OK hanya jika Anda yakin.');
+                if (!ok) {
+                    console.warn('Penyimpanan dibatalkan oleh pengaman data:', drop);
+                    return false;
+                }
+            }
             try {
-                await setDoc(docRef, {
-                    tasks: window.tasks,
-                    discussions: window.discussions,
-                    todoList: window.todoList,
-                    manualRecall: window.manualRecall,
-                    categoryCodes: window.categoryCodes,
-                    presences: window.presences,
-                    contacts: window.contacts,
-                    accounts: window.accounts,
-                    lastUpdated: new Date().toISOString()
-                });
+                if (window.WTSafety && window.WTSafety.beforeSave) window.WTSafety.beforeSave();
+                await setDoc(docRef, payload);
+                window._serverCounts = after;
+                return true;
             } catch (e) {
                 console.error("Cloud Sync Error: ", e);
+                var em = '❌ Gagal menyimpan ke server: ' + ((e && (e.code || e.message)) || e) +
+                    (e && e.code === 'permission-denied' ? '\n\n(Ditolak oleh Firestore Rules — kemungkinan penyimpanan ini akan mengosongkan data.)' : '');
+                if (window.WTSafety && window.WTSafety.toast) window.WTSafety.toast(em, 'error'); else alert(em);
+                return false;
             }
         }
         window.saveData = syncToFirebase;
 
-        // Seed profil default (sekali). Password TIDAK disimpan di sini —
+        // Seed profil default. Password TIDAK disimpan di sini —
         // password dikelola oleh Firebase Authentication (dibuat di Console).
+        // AMAN: hanya menulis field 'accounts' dengan merge:true, data lain tidak tersentuh.
         window.seedDefaultAccounts = async function() {
             if (window._seedingAccounts) return;
             if (window.accounts && window.accounts.length) return;
+            if (!window._dataReady) return;
             window._seedingAccounts = true;
             try {
                 window.accounts = window.DEFAULT_USERS.map(function(u) {
@@ -1471,7 +1575,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebas
                 window.USERS = window.accounts.map(function(a) {
                     return { id: a.id, name: a.name, role: a.role, label: a.label };
                 });
-                await window.saveData();
+                await setDoc(docRef, { accounts: window.accounts, lastUpdated: new Date().toISOString(), lastUpdatedBy: 'seed-akun-bawaan' }, { merge: true });
                 window.renderLoginAccounts();
             } catch (e) {
                 console.error("Seed accounts error:", e);
